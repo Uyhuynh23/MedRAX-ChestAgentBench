@@ -121,6 +121,9 @@ class Agent:
         if self.system_prompt:
             messages = [SystemMessage(content=self.system_prompt)] + messages
 
+        # Count how many tool-calling turns have already been executed
+        tool_turns = sum(1 for m in state["messages"] if getattr(m, "tool_calls", None))
+
         # Smart Rate Pacer with Random Jitter for Cloud Gemini API (~10 RPM safe pacing, prevents bot/abuse flags)
         # Note: When local GPU tools run (~7-10s), elapsed >= target_interval naturally so 0s is wasted!
         base_url_env = (os.getenv("OPENAI_BASE_URL") or "").lower()
@@ -132,6 +135,39 @@ class Agent:
             if elapsed < target_interval:
                 time.sleep(target_interval - elapsed)
             self._last_api_call_ts = time.time()
+
+        # On the final synthesis turn (after 2 tool-calling rounds), invoke raw_model WITHOUT tools bound
+        # using a clean [SystemMessage, HumanMessage] payload (original prompt+images + tool findings).
+        # This prevents the LLM from emitting a 3rd tool call that would be cut off with empty text,
+        # while staying 100% compatible with Gemini/OpenAI/Ollama message validation rules.
+        if tool_turns >= 2 and getattr(self, "raw_model", None) is not None:
+            tool_findings = []
+            for m in state["messages"]:
+                if m.__class__.__name__ == "ToolMessage" and getattr(m, "content", None):
+                    t_name = getattr(m, "name", "tool")
+                    tool_findings.append(f"[{t_name}]: {str(m.content)[:1500]}")
+
+            first_human = next((m for m in state["messages"] if m.__class__.__name__ == "HumanMessage"), None)
+            synth_suffix = (
+                "\n\n--- Radiology Tool Findings (Gathered from Previous Turns) ---\n"
+                + ("\n".join(tool_findings) if tool_findings else "No tool findings returned.")
+                + "\n\nYou have completed tool inspection. Do NOT request any further tools. "
+                "Critically weigh your direct visual inspection of the chest radiograph(s) against the tool outputs "
+                "(remember smaller automated tools can occasionally produce false positives or misses), "
+                "state your concise clinical reasoning, and conclude explicitly with 'Answer: X' (where X is A, B, C, D, E, or F)."
+            )
+
+            if first_human is not None and isinstance(first_human.content, list):
+                synth_content = list(first_human.content) + [{"type": "text", "text": synth_suffix}]
+                synth_msg = HumanMessage(content=synth_content)
+            elif first_human is not None:
+                synth_msg = HumanMessage(content=f"{first_human.content}{synth_suffix}")
+            else:
+                synth_msg = HumanMessage(content=synth_suffix)
+
+            synth_messages = ([SystemMessage(content=self.system_prompt)] if self.system_prompt else []) + [synth_msg]
+            response = self.raw_model.invoke(synth_messages)
+            return {"messages": [response]}
 
         response = self.model.invoke(messages)
         return {"messages": [response]}

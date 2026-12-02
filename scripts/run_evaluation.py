@@ -18,6 +18,7 @@ import re
 import sys
 import json
 import time
+import shutil
 import torch
 import base64
 import argparse
@@ -386,28 +387,40 @@ def evaluate_medrax_agent(example: Dict[str, Any], figures_dir: Path, agent: Any
 
     pred_letter = extract_answer_letter(final_content)
 
-    # For local Ollama models only: if model ended on a tool call without final Answer letter, force 1 text synthesis call
+    # Universal Forced Final Synthesis fallback (for BOTH cloud Gemini and local Ollama models):
+    # If the model ended without an explicit A-F answer letter, invoke raw_model (no tools bound)
+    # with the original prompt/images and gathered tool outputs so it MUST output 'Answer: X'.
     is_local_endpoint = any(k in base_url_str for k in ["localhost", "127.0.0.1"])
-    if is_local_endpoint and not pred_letter and hasattr(agent, "raw_model") and agent.raw_model is not None:
+    if not pred_letter and hasattr(agent, "raw_model") and agent.raw_model is not None:
         tool_outputs = []
         if state and hasattr(state, "values") and "messages" in state.values:
             for msg in state.values["messages"]:
                 if msg.__class__.__name__ == "ToolMessage" and getattr(msg, "content", None):
                     t_name = getattr(msg, "name", "tool")
-                    tool_outputs.append(f"[{t_name}]: {str(msg.content)[:1200]}")
+                    tool_outputs.append(f"[{t_name}]: {str(msg.content)[:1500]}")
         synth_prompt = (
             f"{instruction}\n\n"
             f"Radiology Tool Findings:\n" + ("\n".join(tool_outputs) if tool_outputs else "No additional tool findings.") + "\n\n"
-            f"Based on the findings above, state your clinical conclusion and end explicitly with 'Answer: X' (where X is A, B, C, D, E, or F)."
+            f"Do NOT call any tools. Weigh your direct visual inspection of the chest radiograph(s) against the tool findings above, "
+            f"state your concise clinical conclusion, and end explicitly with 'Answer: X' (where X is A, B, C, D, E, or F)."
         )
+        if not is_local_endpoint and (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
+            wait_for_gemini_rate_limit(base_interval=5.2)
         try:
-            synth_resp = agent.raw_model.invoke([HumanMessage(content=synth_prompt)])
+            if is_vision and content_list:
+                synth_msg = HumanMessage(content=[{"type": "text", "text": synth_prompt}] + content_list)
+            else:
+                synth_msg = HumanMessage(content=synth_prompt)
+            synth_resp = agent.raw_model.invoke([synth_msg])
             synth_txt = extract_message_text(getattr(synth_resp, "content", ""), synth_resp)
             if synth_txt:
                 final_content = synth_txt
                 pred_letter = extract_answer_letter(final_content)
-        except Exception:
-            pass
+        except Exception as e_synth:
+            err_str = str(e_synth).lower()
+            if any(k in err_str for k in ["429", "quota", "resource_exhausted", "rate limit", "too many requests"]):
+                raise DailyQuotaExhaustedError(str(e_synth))
+            print(f"  [Warning] Synthesis fallback failed: {e_synth}")
 
     return {
         "raw_response": final_content,
@@ -426,6 +439,7 @@ def run_benchmark(
     device: str = "cuda",
     resume: bool = True,
     reset: bool = False,
+    retry_null: bool = False,
 ):
     data_path = Path(data_dir).resolve()
     metadata_file = data_path / "metadata.jsonl"
@@ -437,7 +451,7 @@ def run_benchmark(
     pred_file = out_path / "predictions.jsonl"
     summary_file = out_path / "summary.json"
 
-    # Reset or Resume handling
+    # Reset, Retry-Null, or Resume handling
     done_ids = set()
     existing_preds = []
     if reset:
@@ -446,6 +460,46 @@ def run_benchmark(
             pred_file.unlink()
         if summary_file.exists():
             summary_file.unlink()
+    elif retry_null and pred_file.exists():
+        all_items = []
+        with open(pred_file, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    all_items.append(json.loads(line))
+
+        # Deduplicate keeping valid A-F predictions, separating out null/invalid records for re-evaluation
+        valid_by_qid = {}
+        null_count = 0
+        for item in all_items:
+            qid_str = str(item.get("question_id", ""))
+            pred_val = (item.get("prediction") or "").strip().upper()
+            if pred_val in LETTERS:
+                valid_by_qid[qid_str] = item
+            else:
+                null_count += 1
+
+        valid_preds = list(valid_by_qid.values())
+        if null_count > 0:
+            backup_pred = out_path / f"predictions_backup_before_retry_null_{timestamp}.jsonl"
+            shutil.copy2(pred_file, backup_pred)
+            print(f"[Retry-Null] Backed up original predictions ({len(all_items)} lines) to: {backup_pred.name}")
+            if summary_file.exists():
+                backup_sum = out_path / f"summary_backup_before_retry_null_{timestamp}.json"
+                shutil.copy2(summary_file, backup_sum)
+                print(f"[Retry-Null] Backed up original summary to: {backup_sum.name}")
+
+            # Rewrite predictions.jsonl with ONLY valid predictions so newly re-evaluated null questions append cleanly
+            with open(pred_file, "w", encoding="utf-8") as out_f:
+                for rec in valid_preds:
+                    out_f.write(json.dumps(rec) + "\n")
+                out_f.flush()
+                os.fsync(out_f.fileno())
+            print(f"[Retry-Null] Kept {len(valid_preds)} valid A-F predictions; stripped {null_count} null predictions for re-evaluation!")
+        else:
+            print(f"[Retry-Null] Found 0 null predictions among {len(valid_preds)} saved records. Will only evaluate any missing questions.")
+
+        existing_preds = valid_preds
+        done_ids = set(valid_by_qid.keys())
     elif resume and pred_file.exists():
         with open(pred_file, "r", encoding="utf-8") as f:
             for line in f:
@@ -501,6 +555,8 @@ def run_benchmark(
 
     correct = 0
     total = 0
+    answered_total = 0
+    null_total = 0
     cat_correct = defaultdict(int)
     cat_total = defaultdict(int)
 
@@ -510,6 +566,10 @@ def run_benchmark(
         pred = (p.get("prediction") or "").strip().upper()
         is_corr = (pred == ans)
         total += 1
+        if pred in LETTERS:
+            answered_total += 1
+        else:
+            null_total += 1
         if is_corr:
             correct += 1
         p_cats = p.get("categories") or p.get("category") or []
@@ -520,7 +580,7 @@ def run_benchmark(
             if is_corr:
                 cat_correct[cat] += 1
 
-    BATCH_SIZE = 10  # Flush to Google Drive every N questions
+    BATCH_SIZE = 5 if retry_null else 10  # Flush to Google Drive every N questions
     pending_records = []
 
     def flush_batch(records):
@@ -571,6 +631,10 @@ def run_benchmark(
 
             total += 1
             session_evaluated += 1
+            if pred_letter in LETTERS:
+                answered_total += 1
+            else:
+                null_total += 1
             if is_correct:
                 correct += 1
 
@@ -596,11 +660,11 @@ def run_benchmark(
             status_symbol = "✓" if is_correct else "✗"
             print(f"[{idx}/{len(rows)}] QID: {qid} | Pred: {pred_letter} Gold: {gold_ans} {status_symbol} | Running Acc: {curr_acc:.2f}% ({correct}/{total})")
 
-            # Batch commit: force-sync every BATCH_SIZE (10) questions to Google Drive
+            # Batch commit: force-sync every BATCH_SIZE questions to Google Drive
             if len(pending_records) >= BATCH_SIZE:
                 flush_batch(pending_records)
                 pending_records = []
-                print(f"  [Drive Sync] Flushed batch of 10 to Google Drive at question {idx}.")
+                print(f"  [Drive Sync] Flushed batch of {BATCH_SIZE} to Google Drive at question {idx}.")
 
         except DailyQuotaExhaustedError as e_quota:
             if pending_records:
@@ -639,6 +703,7 @@ def run_benchmark(
 
     # Compute Final Summary Metrics
     overall_acc = (correct / total) * 100 if total > 0 else 0.0
+    answered_acc = (correct / answered_total) * 100 if answered_total > 0 else 0.0
     category_summary = {}
     for cat in CATEGORIES_LIST:
         c_tot = sum(v for k, v in cat_total.items() if str(k).strip().lower() == cat.lower())
@@ -653,8 +718,11 @@ def run_benchmark(
         "mode": mode,
         "model": model_name,
         "total_evaluated": total,
+        "total_answered": answered_total,
+        "total_null": null_total,
         "total_correct": correct,
         "overall_accuracy": round(overall_acc, 2),
+        "answered_accuracy": round(answered_acc, 2),
         "category_metrics": category_summary,
         "completion_time": datetime.now().isoformat(),
     }
@@ -664,7 +732,8 @@ def run_benchmark(
 
     print("\n=======================================================")
     print(f" Evaluation Completed!")
-    print(f" Overall Accuracy: {overall_acc:.2f}% ({correct}/{total})")
+    print(f" Overall Accuracy  : {overall_acc:.2f}% ({correct}/{total})")
+    print(f" Answered Accuracy : {answered_acc:.2f}% ({correct}/{answered_total}) | Null predictions: {null_total}")
     print(f" Category Breakdown:")
     for cat, data in category_summary.items():
         print(f"   - {cat:<18}: {data['accuracy']:>6.2f}% ({data['correct']}/{data['total']})")
@@ -685,6 +754,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--reset", action="store_true", help="Clear all previous predictions to evaluate completely fresh (100%%) under this model")
+    parser.add_argument("--retry-null", action="store_true", help="Backup predictions.jsonl, keep all valid A-F answers, and re-evaluate ONLY null/missing predictions")
     args = parser.parse_args()
 
     # Apply explicit CLI credentials if provided
@@ -711,4 +781,5 @@ if __name__ == "__main__":
         device=args.device,
         resume=(not args.no_resume and not args.reset),
         reset=args.reset,
+        retry_null=args.retry_null,
     )
